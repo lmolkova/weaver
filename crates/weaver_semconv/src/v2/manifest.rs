@@ -10,6 +10,9 @@
 
 use std::vec;
 
+use crate::forward_compat::{
+    annotate_schema, parse_v2_minor, prune_unknown, IgnoredContent, DEFINITION_MINOR_VERSION,
+};
 use crate::schema_url::SchemaUrl;
 use crate::v2::is_v2_file_format;
 use crate::v2::stability::Stability;
@@ -21,8 +24,9 @@ use crate::{
     read_bounded_yaml_file, yaml_size_limit_message, BoundedReadError, Error,
     DEFAULT_MAX_YAML_FILE_BYTES,
 };
-use schemars::JsonSchema;
+use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use weaver_common::vdir::VirtualDirectoryPath;
 
 /// The file format version of the definition manifest.
@@ -38,9 +42,8 @@ pub const PUBLICATION_MANIFEST_FILE_FORMAT: &str = "manifest/2.0";
 /// by `weaver registry package`.
 #[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
 pub struct DefinitionRegistryManifest {
-    /// The file format version of this definition manifest.
-    /// Always `"definition_manifest/2.0"` in this version.
-    #[schemars(extend("const" = "definition_manifest/2.0"))]
+    /// The file format version of this definition manifest: `definition_manifest/2.<minor>`.
+    #[schemars(extend("pattern" = r"^definition_manifest/2\.\d+$"))]
     pub file_format: String,
 
     /// The schema URL for this registry.
@@ -257,6 +260,64 @@ impl RawManifestFields {
     }
 }
 
+/// Removes the deprecated registry and dependency `name` and warns about it.
+fn remove_legacy_names(
+    value: &mut serde_json::Value,
+    path: &std::path::Path,
+    nfes: &mut Vec<Error>,
+) {
+    let mut found = vec![];
+    if value
+        .as_object_mut()
+        .and_then(|m| m.remove("name"))
+        .is_some()
+    {
+        found.push("name".to_owned());
+    }
+    if let Some(deps) = value.get_mut("dependencies").and_then(|d| d.as_array_mut()) {
+        for (i, dep) in deps.iter_mut().enumerate() {
+            if dep.as_object_mut().and_then(|m| m.remove("name")).is_some() {
+                found.push(format!("dependencies[{i}].name"));
+            }
+        }
+    }
+    if !found.is_empty() {
+        nfes.push(DeprecatedSyntaxInRegistryManifest {
+            path: path.to_path_buf(),
+            error: format!(
+                "`name` is deprecated and ignored; `schema_url` identifies the registry. Remove: {}.",
+                found.join(", ")
+            ),
+        });
+    }
+}
+
+/// Returns the JSON schema of the definition manifest with closed objects for unknown-field checks.
+fn definition_manifest_raw_schema() -> &'static serde_json::Value {
+    static SCHEMA: OnceLock<serde_json::Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let mut schema = serde_json::to_value(schema_for!(DefinitionRegistryManifest))
+            .expect("Failed to serialize definition manifest schema");
+        // Closed only for unknown-field detection; the published schema and the shared
+        // `Dependency` (also used by the publication manifest) stay open.
+        for pointer in ["", "/$defs/Dependency"] {
+            if let Some(obj) = schema.pointer_mut(pointer).and_then(|d| d.as_object_mut()) {
+                _ = obj.insert(
+                    "additionalProperties".to_owned(),
+                    serde_json::Value::Bool(false),
+                );
+            }
+        }
+        schema
+    })
+}
+
+/// Returns the JSON schema of the definition manifest annotated with open-enum fallbacks.
+fn definition_manifest_schema() -> &'static serde_json::Value {
+    static SCHEMA: OnceLock<serde_json::Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| annotate_schema(definition_manifest_raw_schema().clone()))
+}
+
 /// A registry manifest that can be either a definition or a publication manifest (version 2).
 ///
 /// The `file_format` field is the discriminator:
@@ -313,12 +374,55 @@ impl RegistryManifest {
                 });
             }
         };
-        let raw: RawManifestFields =
-            serde_saphyr::from_str(&raw_yaml).map_err(|e| InvalidRegistryManifest {
-                path: manifest_path_buf.clone(),
-                error: e.to_string(),
-            })?;
-        raw.into_manifest(&manifest_path_buf, nfes)
+        let invalid = |e: &dyn std::fmt::Display| InvalidRegistryManifest {
+            path: manifest_path_buf.clone(),
+            error: e.to_string(),
+        };
+        let value: serde_json::Value =
+            serde_saphyr::from_str(&raw_yaml).map_err(|e| invalid(&e))?;
+        let file_format = value.get("file_format").and_then(serde_json::Value::as_str);
+        let definition_minor = match file_format {
+            None => Some(0),
+            Some(f) => parse_v2_minor(f, "definition_manifest"),
+        };
+
+        if let Some(minor) = definition_minor.filter(|m| *m > DEFINITION_MINOR_VERSION) {
+            // Written for a newer minor: drop what this build doesn't know.
+            let mut pruned = value;
+            remove_legacy_names(&mut pruned, &manifest_path_buf, nfes);
+            let ignored = prune_unknown(&mut pruned, definition_manifest_schema());
+            let raw: RawManifestFields = serde_json::from_value(pruned).map_err(|e| invalid(&e))?;
+            let manifest = raw.into_manifest(&manifest_path_buf, nfes)?;
+            if !ignored.is_empty() {
+                nfes.push(Error::IgnoredNewerFormatContent(IgnoredContent {
+                    path: manifest_path_buf.display().to_string(),
+                    file_format: format!("definition_manifest/2.{minor}"),
+                    ignored,
+                }));
+            }
+            return Ok(manifest);
+        }
+
+        let raw: RawManifestFields = serde_saphyr::from_str(&raw_yaml).map_err(|e| invalid(&e))?;
+        let manifest = raw.into_manifest(&manifest_path_buf, nfes)?;
+        if definition_minor.is_some() {
+            let mut value = value;
+            remove_legacy_names(&mut value, &manifest_path_buf, nfes);
+            if let Some(obj) = value.as_object_mut() {
+                // Missing `file_format` was already reported; don't let it hide unknown fields.
+                _ = obj
+                    .entry("file_format")
+                    .or_insert_with(|| DEFINITION_MANIFEST_FILE_FORMAT.into());
+            }
+            let unknown = prune_unknown(&mut value, definition_manifest_raw_schema());
+            if !unknown.is_empty() {
+                return Err(invalid(&format!(
+                    "unknown field(s): {}",
+                    unknown.join(", ")
+                )));
+            }
+        }
+        Ok(manifest)
     }
 
     /// Returns the schema URL of the registry.
@@ -892,5 +996,81 @@ semconv_version: "1.0.0"
             ),
             "unexpected error message: {err}"
         );
+    }
+
+    #[test]
+    fn test_definition_manifest_known_minor_rejects_unknown_fields() {
+        for header in ["file_format: definition_manifest/2.0\n", ""] {
+            let yaml = format!(
+                "{header}name: legacy\nschema_url: https://example.com/schemas/1.0.0\nfuture: x\ndependencies:\n  - name: legacy\n    schema_url: https://example.com/dep/1.0.0\n    future: x\n"
+            );
+            let mut nfes = vec![];
+            let err = manifest_from_yaml(&yaml, &mut nfes).unwrap_err();
+            assert!(
+                nfes.iter().any(
+                    |e| matches!(e, DeprecatedSyntaxInRegistryManifest { error, .. }
+                    if error.contains("name, dependencies[0].name"))
+                ),
+                "{nfes:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("unknown field(s): future, dependencies[0].future"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_definition_manifest_newer_minor_ignores_unknown_fields() {
+        let mut nfes = vec![];
+        let manifest = manifest_from_yaml(
+            "file_format: definition_manifest/2.3\nschema_url: https://example.com/schemas/1.0.0\nstability: mature\nfuture: x\ndependencies:\n  - schema_url: https://example.com/dep/1.0.0\n    future: x\n",
+            &mut nfes,
+        )
+        .expect("newer minor loads");
+        assert!(matches!(manifest, RegistryManifest::Definition(_)));
+        assert_eq!(manifest.dependencies().len(), 1);
+        let [Error::IgnoredNewerFormatContent(content)] = nfes.as_slice() else {
+            panic!("expected one IgnoredNewerFormatContent, got {nfes:?}");
+        };
+        assert_eq!(content.file_format, "definition_manifest/2.3");
+        assert_eq!(
+            content.ignored,
+            vec![
+                "future",
+                "dependencies[0].future",
+                "stability: \"mature\" -> \"development\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_definition_manifest_accepts_stability_experimental_alias() {
+        for header in [
+            "file_format: definition_manifest/2.0\n",
+            "file_format: definition_manifest/2.1\n",
+        ] {
+            let mut nfes = vec![];
+            let manifest = manifest_from_yaml(
+                &format!("{header}schema_url: https://example.com/schemas/1.0.0\nstability: experimental\n"),
+                &mut nfes,
+            )
+            .expect("experimental stability loads");
+            assert!(matches!(manifest, RegistryManifest::Definition(_)));
+            assert!(nfes.is_empty(), "{nfes:?}");
+        }
+    }
+
+    #[test]
+    fn test_publication_manifest_still_tolerates_unknown_fields() {
+        let mut nfes = vec![];
+        let manifest = manifest_from_yaml(
+            "file_format: manifest/2.0\nschema_url: https://example.com/schemas/1.0.0\nresolved_registry_uri: r.yaml\nfuture: x\n",
+            &mut nfes,
+        )
+        .expect("publication manifest loads");
+        assert!(matches!(manifest, RegistryManifest::Publication(_)));
+        assert!(nfes.is_empty(), "{nfes:?}");
     }
 }

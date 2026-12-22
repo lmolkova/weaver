@@ -47,9 +47,9 @@
       }
     },
     "file_format": {
-      "description": "The file format version.",
+      "description": "The file format version: `definition/2.<minor>`. `definition/2` is an alias for `definition/2.0`.",
       "type": "string",
-      "const": "definition/2"
+      "pattern": "^definition/2(\\.\\d+)?$"
     },
     "imports": {
       "description": "A list of imports referencing groups defined in a dependent registry.",

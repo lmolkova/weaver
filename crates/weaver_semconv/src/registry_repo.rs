@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::convert::{v1_dependency_to_v2, v1_manifest_to_v2, v2_manifest_to_v1};
+use crate::forward_compat::IgnoredContent;
 use crate::schema_url::SchemaUrl;
 use crate::v1::manifest::RegistryManifest as V1RegistryManifest;
 use crate::v2::manifest::{
@@ -248,6 +249,9 @@ pub struct RegistryRepo {
 
     /// Path to the manifest file on disk, if present.
     manifest_path: Option<PathBuf>,
+
+    /// Content ignored in a manifest written for a newer definition minor version.
+    manifest_ignored_content: Option<IgnoredContent>,
 }
 
 impl RegistryRepo {
@@ -336,13 +340,23 @@ impl RegistryRepo {
             .map_err(Error::VirtualDirectoryError)?;
         // Try to load manifest
         let manifest_path = ManifestPath::find(registry.path());
+        let mut manifest_ignored_content = None;
         let (manifest, schema_url, manifest_path_buf) = match manifest_path {
             ManifestPath::LegacyPath(ref path) | ManifestPath::RegistryPath(ref path) => {
+                let mut manifest_nfes = vec![];
                 let manifest = VersionedManifest::try_from_file_with_limit(
                     &manifest_path,
-                    nfes,
+                    &mut manifest_nfes,
                     max_yaml_file_size,
                 )?;
+                for e in manifest_nfes {
+                    match e {
+                        Error::IgnoredNewerFormatContent(content) => {
+                            manifest_ignored_content = Some(content);
+                        }
+                        e => nfes.push(e),
+                    }
+                }
                 let schema_url = manifest.schema_url().clone();
                 (Some(manifest), schema_url, Some(path.clone()))
             }
@@ -358,7 +372,15 @@ impl RegistryRepo {
             registry,
             manifest,
             manifest_path: manifest_path_buf,
+            manifest_ignored_content,
         })
+    }
+
+    /// Content ignored in a manifest written for a newer definition minor version.
+    /// It is reported together with the registry's definition files.
+    #[must_use]
+    pub fn manifest_ignored_content(&self) -> Option<&IgnoredContent> {
+        self.manifest_ignored_content.as_ref()
     }
 
     /// Returns the registry name (from manifest if present, otherwise top-level field).
@@ -478,6 +500,7 @@ impl Default for RegistryRepo {
             registry: Default::default(),
             manifest: None,
             manifest_path: None,
+            manifest_ignored_content: None,
         }
     }
 }

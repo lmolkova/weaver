@@ -17,6 +17,7 @@ use weaver_common::vdir::{explain_missing_path, VirtualDirectoryLoader, VirtualD
 use weaver_resolved_schema::v1::ResolvedTelemetrySchema as V1Schema;
 use weaver_resolved_schema::v2::provenance::DependencyRef;
 use weaver_resolved_schema::v2::ResolvedTelemetrySchema as V2Schema;
+use weaver_semconv::forward_compat::summarize_ignored_content;
 use weaver_semconv::registry_repo::{is_semantic_convention_file, RegistryRepo};
 use weaver_semconv::schema_url::SchemaUrl;
 use weaver_semconv::semconv::{SemConvSpecWithProvenance, Versioned};
@@ -1011,6 +1012,7 @@ fn load_definition_repository(
             .is_some_and(|s| s.starts_with('.'))
     }
     let local_path = registry_repo.path().to_path_buf();
+    let manifest_ignored_content = registry_repo.manifest_ignored_content().cloned();
 
     // Checked before the walk, which reports a missing path only as written.
     if let Err(e) = std::fs::metadata(&local_path) {
@@ -1061,6 +1063,11 @@ fn load_definition_repository(
         }
     }
     specs.sort_by(|a, b| a.provenance.path.cmp(&b.provenance.path));
+    let non_fatal_errors = summarize_ignored_content(
+        registry_repo.registry_path_repr(),
+        non_fatal_errors,
+        manifest_ignored_content,
+    );
 
     WResult::OkWithNFEs(
         LoadedSemconvRegistry::Unresolved {
@@ -1846,6 +1853,52 @@ mod tests {
         )
         .expect("write model");
         reg_dir
+    }
+
+    #[test]
+    fn test_newer_definition_minor_reported_once_per_registry() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        // The loader skips dot-prefixed directories, which includes the temp dir itself.
+        let dir = tmp.path().join("registry");
+        std::fs::create_dir_all(&dir).expect("create registry dir");
+        let future_attr = |key: &str| {
+            format!("file_format: definition/2.1\nattributes:\n  - key: {key}\n    type: string\n    brief: b\n    stability: stable\n    future: x\n")
+        };
+        std::fs::write(
+            dir.as_path().join("manifest.yaml"),
+            "file_format: definition_manifest/2.1\nschema_url: https://example.com/r/1.0.0\nfuture: x\n",
+        )
+        .expect("write manifest");
+        std::fs::write(dir.as_path().join("a.yaml"), future_attr("a")).expect("write a");
+        std::fs::write(dir.as_path().join("b.yaml"), future_attr("b")).expect("write b");
+
+        let repo = RegistryRepo::try_new(
+            None,
+            &VirtualDirectoryPath::LocalFolder {
+                path: dir.as_path().to_string_lossy().into_owned(),
+            },
+            &mut vec![],
+        )
+        .expect("create repo");
+        let (_, nfes) = load_definition_repository(repo, false, vec![], None)
+            .into_result_with_non_fatal()
+            .expect("registry loads");
+        let [Error::FailToResolveDefinition(weaver_semconv::Error::NewerDefinitionFormat {
+            files,
+            ..
+        })] = nfes.as_slice()
+        else {
+            panic!("expected one NewerDefinitionFormat, got {nfes:?}");
+        };
+        let formats: Vec<&str> = files.iter().map(|f| f.file_format.as_str()).collect();
+        assert_eq!(
+            formats,
+            vec![
+                "definition_manifest/2.1",
+                "definition/2.1",
+                "definition/2.1"
+            ]
+        );
     }
 
     #[test]

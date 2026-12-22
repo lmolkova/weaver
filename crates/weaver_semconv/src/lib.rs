@@ -19,6 +19,7 @@ pub mod attribute_role;
 pub use attribute_role::AttributeRole;
 pub mod convert;
 pub mod deprecated;
+pub mod forward_compat;
 pub mod json_schema;
 pub mod provenance;
 pub mod registry_repo;
@@ -535,7 +536,7 @@ pub enum Error {
     },
 
     /// This indicates the file format (version) is not recognized.
-    #[error("Invalid file format: `{field_key}: {field_value}`. Expected 'file_format: definition/1' or 'file_format: definition/2'.")]
+    #[error("Invalid file format: `{field_key}: {field_value}`. Expected 'file_format: definition/1' or 'file_format: definition/2.<minor>'.")]
     #[diagnostic(severity(Error))]
     InvalidFileFormat {
         /// The file_format or version field key.
@@ -543,6 +544,26 @@ pub enum Error {
 
         /// The version specified.
         field_value: String,
+    },
+
+    /// A file written for a newer definition minor version had content this build does not know.
+    /// Loaders merge these into [`Error::NewerDefinitionFormat`].
+    #[error("Ignored content unknown to this weaver version in {0}")]
+    #[diagnostic(severity(Warning))]
+    IgnoredNewerFormatContent(forward_compat::IgnoredContent),
+
+    /// A registry was written for a newer definition minor version than this build supports.
+    #[error(
+        "Registry `{registry}` uses a newer definition format than this weaver version supports (2.{}). Upgrade weaver; ignored content:\n{}",
+        forward_compat::DEFINITION_MINOR_VERSION,
+        files.iter().map(|f| format!("  - {f}")).collect::<Vec<_>>().join("\n")
+    )]
+    #[diagnostic(severity(Warning))]
+    NewerDefinitionFormat {
+        /// The registry path or URL.
+        registry: String,
+        /// The files with ignored content.
+        files: Vec<forward_compat::IgnoredContent>,
     },
 
     /// This indicates that deprecated property is invalid
