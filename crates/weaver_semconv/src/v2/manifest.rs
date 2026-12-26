@@ -11,7 +11,8 @@
 use std::vec;
 
 use crate::forward_compat::{
-    annotate_schema, parse_v2_minor, prune_unknown, IgnoredContent, DEFINITION_MINOR_VERSION,
+    annotate_schema, is_strict_mode_enabled, parse_v2_minor, prune_unknown, IgnoredContent,
+    DEFINITION_MINOR_VERSION,
 };
 use crate::schema_url::SchemaUrl;
 use crate::v2::is_v2_file_format;
@@ -351,6 +352,15 @@ impl RegistryManifest {
         nfes: &mut Vec<Error>,
         max_bytes: Option<u64>,
     ) -> Result<Self, Error> {
+        Self::try_from_file_with_options(path, nfes, max_bytes, is_strict_mode_enabled())
+    }
+
+    fn try_from_file_with_options<P: AsRef<std::path::Path>>(
+        path: P,
+        nfes: &mut Vec<Error>,
+        max_bytes: Option<u64>,
+        strict: bool,
+    ) -> Result<Self, Error> {
         let manifest_path_buf = path.as_ref().to_path_buf();
 
         if !manifest_path_buf.exists() {
@@ -387,6 +397,13 @@ impl RegistryManifest {
         };
 
         if let Some(minor) = definition_minor.filter(|m| *m > DEFINITION_MINOR_VERSION) {
+            if strict {
+                return Err(Error::UnsupportedNewerDefinitionMinor {
+                    path_or_url: manifest_path_buf.display().to_string(),
+                    file_format: format!("definition_manifest/2.{minor}"),
+                    max_supported_minor: DEFINITION_MINOR_VERSION,
+                });
+            }
             // Written for a newer minor: drop what this build doesn't know.
             let mut pruned = value;
             remove_legacy_names(&mut pruned, &manifest_path_buf, nfes);
@@ -1060,6 +1077,38 @@ semconv_version: "1.0.0"
             assert!(matches!(manifest, RegistryManifest::Definition(_)));
             assert!(nfes.is_empty(), "{nfes:?}");
         }
+    }
+
+    #[test]
+    fn test_definition_manifest_strict_mode_rejects_newer_minor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("manifest.yaml");
+        std::fs::write(
+            &path,
+            "file_format: definition_manifest/2.1\nschema_url: https://example.com/schemas/1.0.0\n",
+        )
+        .expect("write manifest");
+        let mut nfes = vec![];
+        let err = RegistryManifest::try_from_file_with_options(&path, &mut nfes, None, true)
+            .expect_err("strict mode must reject newer minor manifest");
+        assert!(matches!(
+            err,
+            Error::UnsupportedNewerDefinitionMinor {
+                ref file_format,
+                max_supported_minor: DEFINITION_MINOR_VERSION,
+                ..
+            } if file_format == "definition_manifest/2.1"
+        ));
+
+        let ok_path = dir.path().join("ok_manifest.yaml");
+        std::fs::write(
+            &ok_path,
+            "file_format: definition_manifest/2.0\nschema_url: https://example.com/schemas/1.0.0\n",
+        )
+        .expect("write ok manifest");
+        assert!(
+            RegistryManifest::try_from_file_with_options(&ok_path, &mut nfes, None, true).is_ok()
+        );
     }
 
     #[test]

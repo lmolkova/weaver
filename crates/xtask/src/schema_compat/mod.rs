@@ -10,7 +10,9 @@ use crate::git::{read_files_at_tag, remote_tags};
 use anyhow::{bail, Context};
 use assert_cmd::Command;
 use model::normalize;
-use rules::{failing_findings, run_rules, Finding, SchemaKind, Severity};
+use rules::{
+    apply_allowlist, failing_findings, run_rules, Finding, SchemaKind, Severity, ALLOWLIST,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -212,9 +214,20 @@ pub fn run() -> anyhow::Result<()> {
 
         let findings = run_rules(&normalize(&baseline), &normalize(&current), check.kind);
         let failing = failing_findings(findings, baseline_ver, current_ver);
+        let (failing, allowlisted) = apply_allowlist(check.name, failing, ALLOWLIST);
 
         if failing.is_empty() {
-            println!("OK");
+            if allowlisted.is_empty() {
+                println!("OK");
+            } else {
+                println!("OK ({} allowlisted)", allowlisted.len());
+                for entry in allowlisted {
+                    println!(
+                        "    allowlisted [{}] {}: {}",
+                        entry.rule_id, entry.path, entry.reason
+                    );
+                }
+            }
         } else {
             println!("DIFF");
             failures.insert(check.name, (baseline_fmt, current_fmt, check.bump, failing));

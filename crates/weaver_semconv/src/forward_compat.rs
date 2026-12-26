@@ -9,11 +9,31 @@
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::fmt::{Display, Formatter};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::Error;
 
 /// Newest `definition/2.N` and `definition_manifest/2.N` minor version this build understands.
 pub const DEFINITION_MINOR_VERSION: u32 = 0;
+
+/// When enabled, files declaring a newer definition minor version fail instead of loading leniently.
+static STRICT_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Enables strict mode, rejecting definition files and manifests with a newer minor version.
+pub fn enable_strict_mode() {
+    STRICT_MODE.store(true, Ordering::Relaxed);
+}
+
+/// Disables strict mode.
+pub fn disable_strict_mode() {
+    STRICT_MODE.store(false, Ordering::Relaxed);
+}
+
+/// Returns true if strict mode is enabled.
+#[must_use]
+pub fn is_strict_mode_enabled() -> bool {
+    STRICT_MODE.load(Ordering::Relaxed)
+}
 
 /// What to remove when a value is an unknown variant.
 #[derive(Debug)]

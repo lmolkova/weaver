@@ -4,7 +4,8 @@
 
 use crate::convert::v2_to_v1_spec;
 use crate::forward_compat::{
-    annotate_schema, parse_v2_minor, prune_unknown, IgnoredContent, DEFINITION_MINOR_VERSION,
+    annotate_schema, is_strict_mode_enabled, parse_v2_minor, prune_unknown, IgnoredContent,
+    DEFINITION_MINOR_VERSION,
 };
 use crate::json_schema::JsonSchemaValidator;
 use crate::provenance::Provenance;
@@ -307,6 +308,15 @@ fn from_yaml_str(
     provenance: &str,
     warnings: &mut Vec<Error>,
 ) -> Result<Versioned, Error> {
+    from_yaml_str_with_strict(raw_yaml, provenance, is_strict_mode_enabled(), warnings)
+}
+
+fn from_yaml_str_with_strict(
+    raw_yaml: &str,
+    provenance: &str,
+    strict: bool,
+    warnings: &mut Vec<Error>,
+) -> Result<Versioned, Error> {
     let normalized_provenance = provenance.replace('\\', "/");
     let provenance = normalized_provenance.as_str();
     let yaml_value: Value = serde_saphyr::from_str_with_options(
@@ -324,6 +334,13 @@ fn from_yaml_str(
 
     match format {
         FileFormat::V2 { minor } => {
+            if strict && minor > DEFINITION_MINOR_VERSION {
+                return Err(Error::UnsupportedNewerDefinitionMinor {
+                    path_or_url: provenance.to_owned(),
+                    file_format: format!("definition/2.{minor}"),
+                    max_supported_minor: DEFINITION_MINOR_VERSION,
+                });
+            }
             match serde_saphyr::from_str_with_options::<RawSemConvSpecV2>(raw_yaml, opts) {
                 Ok(raw) => Ok(Versioned::V2(raw.into())),
                 Err(_) if minor > DEFINITION_MINOR_VERSION => {
@@ -1117,5 +1134,32 @@ attributes:
             semconv_from_file(&spec),
             WResult::FatalErr(Error::InvalidFileFormat { .. })
         ));
+    }
+
+    #[test]
+    fn test_strict_mode_rejects_newer_minor_even_without_unknown_content() {
+        let spec = "file_format: definition/2.1\nattributes:\n  - key: a\n    type: string\n    brief: b\n    stability: stable\n";
+        let mut warnings = vec![];
+        let err = from_yaml_str_with_strict(spec, "test.yaml", true, &mut warnings)
+            .expect_err("strict mode must reject newer minor");
+        assert!(matches!(
+            err,
+            Error::UnsupportedNewerDefinitionMinor {
+                ref file_format,
+                max_supported_minor: DEFINITION_MINOR_VERSION,
+                ..
+            } if file_format == "definition/2.1"
+        ));
+
+        for supported in ["definition/2", "definition/2.0"] {
+            let ok_spec = format!(
+                "file_format: {supported}\nattributes:\n  - key: a\n    type: string\n    brief: b\n    stability: stable\n"
+            );
+            let mut warnings = vec![];
+            assert!(
+                from_yaml_str_with_strict(&ok_spec, "test.yaml", true, &mut warnings).is_ok(),
+                "{supported} must load in strict mode"
+            );
+        }
     }
 }

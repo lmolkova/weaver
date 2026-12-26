@@ -546,6 +546,20 @@ pub enum Error {
         field_value: String,
     },
 
+    /// A file declared a newer definition minor version while strict mode is enabled.
+    #[error(
+        "Unsupported newer file format `{file_format}` in `{path_or_url}`: strict mode rejects minor versions newer than 2.{max_supported_minor}. Upgrade weaver or disable strict mode."
+    )]
+    #[diagnostic(severity(Error))]
+    UnsupportedNewerDefinitionMinor {
+        /// The path or URL of the file.
+        path_or_url: String,
+        /// The `file_format` declared by the file.
+        file_format: String,
+        /// The newest minor version supported by this build.
+        max_supported_minor: u32,
+    },
+
     /// A file written for a newer definition minor version had content this build does not know.
     /// Loaders merge these into [`Error::NewerDefinitionFormat`].
     #[error("Ignored content unknown to this weaver version in {0}")]

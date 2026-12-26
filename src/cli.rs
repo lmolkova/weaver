@@ -34,6 +34,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub future: bool,
 
+    /// Reject definition files and manifests declaring a newer minor version than this
+    /// weaver build supports.
+    #[arg(long, global = true)]
+    pub strict: bool,
+
     /// Allow git credential helpers when cloning registries from private repositories.
     /// By default, git operations are isolated and cannot access global git config
     /// or credential helpers. Enable this flag to authenticate with private registries

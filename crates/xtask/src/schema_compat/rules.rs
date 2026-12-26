@@ -132,7 +132,68 @@ pub const RULES: &[Rule] = &[
         scope: RuleScope::InputOnly,
         check: RuleCheck::Schema(variant_policy_required),
     },
+    Rule {
+        id: "CONST_NO_CHANGE",
+        scope: RuleScope::All,
+        check: RuleCheck::Node(const_no_change),
+    },
+    Rule {
+        id: "CONSTRAINT_NO_TIGHTEN",
+        scope: RuleScope::All,
+        check: RuleCheck::Node(constraint_no_tighten),
+    },
+    Rule {
+        id: "CONSTRAINT_RELAXED",
+        scope: RuleScope::All,
+        check: RuleCheck::Node(constraint_relaxed),
+    },
+    Rule {
+        id: "OBJECT_NO_CLOSE",
+        scope: RuleScope::All,
+        check: RuleCheck::Node(object_no_close),
+    },
+    Rule {
+        id: "OBJECT_OPENED",
+        scope: RuleScope::All,
+        check: RuleCheck::Node(object_opened),
+    },
+    Rule {
+        id: "DEFAULT_NO_CHANGE",
+        scope: RuleScope::All,
+        check: RuleCheck::Schema(default_no_change),
+    },
 ];
+
+/// Explicit exception for a compatibility finding (for example, a bug-fix tightening).
+pub struct AllowlistEntry {
+    pub schema: &'static str,
+    pub rule_id: &'static str,
+    pub path: &'static str,
+    pub reason: &'static str,
+}
+
+/// Reviewed exceptions to compatibility findings. Remove entries once the next release tag includes them.
+pub const ALLOWLIST: &[AllowlistEntry] = &[];
+
+/// Removes findings matched by `allowlist`, returning `(remaining, matched_entries)`.
+pub fn apply_allowlist<'a>(
+    schema_name: &str,
+    findings: Vec<Finding>,
+    allowlist: &'a [AllowlistEntry],
+) -> (Vec<Finding>, Vec<&'a AllowlistEntry>) {
+    let mut remaining = Vec::with_capacity(findings.len());
+    let mut matched = vec![];
+    for finding in findings {
+        if let Some(entry) = allowlist.iter().find(|e| {
+            e.schema == schema_name && e.rule_id == finding.rule_id && e.path == finding.path
+        }) {
+            matched.push(entry);
+        } else {
+            remaining.push(finding);
+        }
+    }
+    (remaining, matched)
+}
 
 /// Runs all rules applicable to `kind` against `old` and `new`.
 pub fn run_rules(old: &NormalizedSchema, new: &NormalizedSchema, kind: SchemaKind) -> Vec<Finding> {
@@ -412,6 +473,274 @@ fn variant_policy_required(_old: &NormalizedSchema, new: &NormalizedSchema) -> V
                 "variant type has no forward-compatibility policy in VARIANT_POLICIES",
             ));
         }
+    }
+    findings
+}
+
+fn const_no_change(path: &str, old: &Node, new: &Node) -> Vec<Finding> {
+    if path == "file_format" {
+        return vec![];
+    }
+    match (&old.const_value, &new.const_value) {
+        (Some(a), Some(b)) if a != b => vec![Finding::new(
+            Severity::Breaking,
+            path,
+            format!("const changed from {a} to {b}"),
+        )],
+        _ => vec![],
+    }
+}
+
+fn constraint_no_tighten(path: &str, old: &Node, new: &Node) -> Vec<Finding> {
+    if path == "file_format" {
+        return vec![];
+    }
+    let mut findings = vec![];
+    let oc = &old.constraints;
+    let nc = &new.constraints;
+
+    // Lower bounds tighten when added or increased.
+    for (name, old_v, new_v) in [
+        ("minLength", oc.min_length, nc.min_length),
+        ("minItems", oc.min_items, nc.min_items),
+    ] {
+        match (old_v, new_v) {
+            (None, Some(n)) => findings.push(Finding::new(
+                Severity::Breaking,
+                path,
+                format!("{name} added ({n})"),
+            )),
+            (Some(o), Some(n)) if n > o => findings.push(Finding::new(
+                Severity::Breaking,
+                path,
+                format!("{name} increased from {o} to {n}"),
+            )),
+            _ => {}
+        }
+    }
+    // Upper bounds tighten when added or decreased.
+    for (name, old_v, new_v) in [
+        ("maxLength", oc.max_length, nc.max_length),
+        ("maxItems", oc.max_items, nc.max_items),
+    ] {
+        match (old_v, new_v) {
+            (None, Some(n)) => findings.push(Finding::new(
+                Severity::Breaking,
+                path,
+                format!("{name} added ({n})"),
+            )),
+            (Some(o), Some(n)) if n < o => findings.push(Finding::new(
+                Severity::Breaking,
+                path,
+                format!("{name} decreased from {o} to {n}"),
+            )),
+            _ => {}
+        }
+    }
+    match (oc.minimum, nc.minimum) {
+        (None, Some(n)) => findings.push(Finding::new(
+            Severity::Breaking,
+            path,
+            format!("minimum added ({n})"),
+        )),
+        (Some(o), Some(n)) if n > o => findings.push(Finding::new(
+            Severity::Breaking,
+            path,
+            format!("minimum increased from {o} to {n}"),
+        )),
+        _ => {}
+    }
+    match (oc.maximum, nc.maximum) {
+        (None, Some(n)) => findings.push(Finding::new(
+            Severity::Breaking,
+            path,
+            format!("maximum added ({n})"),
+        )),
+        (Some(o), Some(n)) if n < o => findings.push(Finding::new(
+            Severity::Breaking,
+            path,
+            format!("maximum decreased from {o} to {n}"),
+        )),
+        _ => {}
+    }
+    match (&oc.pattern, &nc.pattern) {
+        (None, Some(p)) => findings.push(Finding::new(
+            Severity::Breaking,
+            path,
+            format!("pattern added ('{p}')"),
+        )),
+        (Some(o), Some(n)) if o != n => findings.push(Finding::new(
+            Severity::Breaking,
+            path,
+            format!("pattern changed from '{o}' to '{n}' (allowlist if strictly relaxed)"),
+        )),
+        _ => {}
+    }
+    findings
+}
+
+fn constraint_relaxed(path: &str, old: &Node, new: &Node) -> Vec<Finding> {
+    if path == "file_format" {
+        return vec![];
+    }
+    let mut findings = vec![];
+    let oc = &old.constraints;
+    let nc = &new.constraints;
+
+    for (name, old_v, new_v) in [
+        ("minLength", oc.min_length, nc.min_length),
+        ("minItems", oc.min_items, nc.min_items),
+    ] {
+        match (old_v, new_v) {
+            (Some(o), None) => findings.push(Finding::new(
+                Severity::Addition,
+                path,
+                format!("{name} removed (was {o})"),
+            )),
+            (Some(o), Some(n)) if n < o => findings.push(Finding::new(
+                Severity::Addition,
+                path,
+                format!("{name} relaxed from {o} to {n}"),
+            )),
+            _ => {}
+        }
+    }
+    for (name, old_v, new_v) in [
+        ("maxLength", oc.max_length, nc.max_length),
+        ("maxItems", oc.max_items, nc.max_items),
+    ] {
+        match (old_v, new_v) {
+            (Some(o), None) => findings.push(Finding::new(
+                Severity::Addition,
+                path,
+                format!("{name} removed (was {o})"),
+            )),
+            (Some(o), Some(n)) if n > o => findings.push(Finding::new(
+                Severity::Addition,
+                path,
+                format!("{name} relaxed from {o} to {n}"),
+            )),
+            _ => {}
+        }
+    }
+    match (oc.minimum, nc.minimum) {
+        (Some(o), None) => findings.push(Finding::new(
+            Severity::Addition,
+            path,
+            format!("minimum removed (was {o})"),
+        )),
+        (Some(o), Some(n)) if n < o => findings.push(Finding::new(
+            Severity::Addition,
+            path,
+            format!("minimum relaxed from {o} to {n}"),
+        )),
+        _ => {}
+    }
+    match (oc.maximum, nc.maximum) {
+        (Some(o), None) => findings.push(Finding::new(
+            Severity::Addition,
+            path,
+            format!("maximum removed (was {o})"),
+        )),
+        (Some(o), Some(n)) if n > o => findings.push(Finding::new(
+            Severity::Addition,
+            path,
+            format!("maximum relaxed from {o} to {n}"),
+        )),
+        _ => {}
+    }
+    match (&oc.pattern, &nc.pattern) {
+        (Some(o), None) => findings.push(Finding::new(
+            Severity::Addition,
+            path,
+            format!("pattern removed (was '{o}')"),
+        )),
+        (Some(o), Some(n)) if o != n => findings.push(Finding::new(
+            Severity::Addition,
+            path,
+            format!("pattern changed from '{o}' to '{n}'"),
+        )),
+        _ => {}
+    }
+    findings
+}
+
+fn object_no_close(path: &str, old: &Node, new: &Node) -> Vec<Finding> {
+    if old.closed == Some(false) && new.closed == Some(true) {
+        vec![Finding::new(
+            Severity::Breaking,
+            path,
+            "object closed (additionalProperties became false)",
+        )]
+    } else {
+        vec![]
+    }
+}
+
+fn object_opened(path: &str, old: &Node, new: &Node) -> Vec<Finding> {
+    if old.closed == Some(true) && new.closed == Some(false) {
+        vec![Finding::new(
+            Severity::Addition,
+            path,
+            "object opened (additionalProperties no longer false)",
+        )]
+    } else {
+        vec![]
+    }
+}
+
+fn parent_and_field(path: &str) -> Option<(&str, &str)> {
+    if path.is_empty() || path.ends_with("[]") || path.ends_with(".*") {
+        return None;
+    }
+    match path.rsplit_once('.') {
+        Some((parent, field)) => Some((parent, field)),
+        None => Some(("", path)),
+    }
+}
+
+fn format_opt_json(v: &Option<serde_json::Value>) -> String {
+    match v {
+        Some(val) => val.to_string(),
+        None => "none".to_owned(),
+    }
+}
+
+fn default_no_change(old: &NormalizedSchema, new: &NormalizedSchema) -> Vec<Finding> {
+    let mut findings = vec![];
+    for (path, old_node) in &old.nodes {
+        let Some(new_node) = new.nodes.get(path) else {
+            continue;
+        };
+        if old_node.default == new_node.default {
+            continue;
+        }
+        // A required property becoming optional with a default is backward-compatible:
+        // existing valid files already specify the property.
+        if old_node.default.is_none() && new_node.default.is_some() {
+            if let Some((parent, field)) = parent_and_field(path) {
+                let was_required = old
+                    .nodes
+                    .get(parent)
+                    .is_some_and(|p| p.required.contains(field));
+                let still_required = new
+                    .nodes
+                    .get(parent)
+                    .is_some_and(|p| p.required.contains(field));
+                if was_required && !still_required {
+                    continue;
+                }
+            }
+        }
+        findings.push(Finding::new(
+            Severity::Breaking,
+            path,
+            format!(
+                "default changed from {} to {}",
+                format_opt_json(&old_node.default),
+                format_opt_json(&new_node.default)
+            ),
+        ));
     }
     findings
 }
@@ -732,5 +1061,128 @@ mod tests {
             detail: "policy violation".to_owned(),
         }];
         assert_eq!(failing_findings(findings, (2, 0), (3, 0)).len(), 1);
+    }
+
+    #[test]
+    fn test_const_no_change() {
+        let old = normalize(&json!({ "properties": { "tag": { "const": "a" } } }));
+        let new = normalize(&json!({ "properties": { "tag": { "const": "b" } } }));
+        let findings = run_rules(&old, &new, SchemaKind::Output);
+        assert!(findings
+            .iter()
+            .any(|f| f.rule_id == "CONST_NO_CHANGE" && f.severity == Severity::Breaking));
+    }
+
+    #[test]
+    fn test_constraints_tightened_and_relaxed() {
+        let old = normalize(&json!({
+            "properties": {
+                "s": { "type": "string", "minLength": 2, "maxLength": 10, "pattern": "^[a-z]+$" },
+                "n": { "type": "number", "minimum": 0.0, "maximum": 10.0 },
+                "arr": { "type": "array", "minItems": 1, "maxItems": 5 }
+            }
+        }));
+        let tighter = normalize(&json!({
+            "properties": {
+                "s": { "type": "string", "minLength": 3, "maxLength": 8, "pattern": "^[a-f]+$" },
+                "n": { "type": "number", "minimum": 1.0, "maximum": 5.0 },
+                "arr": { "type": "array", "minItems": 2, "maxItems": 4 }
+            }
+        }));
+        let tight_findings = run_rules(&old, &tighter, SchemaKind::Output);
+        assert_eq!(
+            tight_findings
+                .iter()
+                .filter(|f| f.rule_id == "CONSTRAINT_NO_TIGHTEN" && f.severity == Severity::Breaking)
+                .count(),
+            7
+        );
+
+        let looser = normalize(&json!({
+            "properties": {
+                "s": { "type": "string", "minLength": 1, "maxLength": 20 },
+                "n": { "type": "number", "minimum": -1.0, "maximum": 20.0 },
+                "arr": { "type": "array", "minItems": 0, "maxItems": 10 }
+            }
+        }));
+        let loose_findings = run_rules(&old, &looser, SchemaKind::Output);
+        assert_eq!(
+            loose_findings
+                .iter()
+                .filter(|f| f.rule_id == "CONSTRAINT_RELAXED" && f.severity == Severity::Addition)
+                .count(),
+            7
+        );
+    }
+
+    #[test]
+    fn test_object_closed_and_opened() {
+        let open = normalize(&json!({ "properties": { "m": { "type": "object" } } }));
+        let closed = normalize(&json!({
+            "properties": { "m": { "type": "object", "additionalProperties": false } }
+        }));
+        assert!(run_rules(&open, &closed, SchemaKind::Output)
+            .iter()
+            .any(|f| f.rule_id == "OBJECT_NO_CLOSE" && f.severity == Severity::Breaking));
+        assert!(run_rules(&closed, &open, SchemaKind::Output)
+            .iter()
+            .any(|f| f.rule_id == "OBJECT_OPENED" && f.severity == Severity::Addition));
+    }
+
+    #[test]
+    fn test_default_no_change() {
+        let old = normalize(&json!({
+            "properties": { "stability": { "type": "string", "default": "development" } }
+        }));
+        let new = normalize(&json!({
+            "properties": { "stability": { "type": "string", "default": "stable" } }
+        }));
+        assert!(run_rules(&old, &new, SchemaKind::Output)
+            .iter()
+            .any(|f| f.rule_id == "DEFAULT_NO_CHANGE" && f.severity == Severity::Breaking));
+
+        // Required property becoming optional with a default is additive, not breaking.
+        let req_old = normalize(&json!({
+            "type": "object",
+            "required": ["stability"],
+            "properties": { "stability": { "type": "string" } }
+        }));
+        let opt_with_default = normalize(&json!({
+            "type": "object",
+            "properties": { "stability": { "type": "string", "default": "development" } }
+        }));
+        let findings = run_rules(&req_old, &opt_with_default, SchemaKind::Output);
+        assert!(!findings.iter().any(|f| f.rule_id == "DEFAULT_NO_CHANGE"));
+        assert!(findings
+            .iter()
+            .any(|f| f.rule_id == "PROPERTY_OPTIONAL_ADDED"));
+    }
+
+    #[test]
+    fn test_allowlist_filters_matching_finding() {
+        let findings = vec![
+            Finding {
+                rule_id: "CONSTRAINT_NO_TIGHTEN",
+                severity: Severity::Breaking,
+                path: "id".to_owned(),
+                detail: "pattern changed".to_owned(),
+            },
+            Finding {
+                rule_id: "PROPERTY_NO_DELETE",
+                severity: Severity::Breaking,
+                path: "other".to_owned(),
+                detail: "property removed".to_owned(),
+            },
+        ];
+        let allowlist = [AllowlistEntry {
+            schema: "SemconvDefinitionV2",
+            rule_id: "CONSTRAINT_NO_TIGHTEN",
+            path: "id",
+            reason: "pattern strictly relaxed",
+        }];
+        let (remaining, matched) = apply_allowlist("SemconvDefinitionV2", findings, &allowlist);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].path, "other");
     }
 }
