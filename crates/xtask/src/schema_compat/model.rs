@@ -15,6 +15,10 @@ pub struct NormalizedSchema {
     /// Nodes keyed by dot/bracket path (`""` for root, `"a.b"` for properties,
     /// `"a[]"` for array items, `"a.*"` for map values).
     pub nodes: BTreeMap<String, Node>,
+    /// Variant nodes in `$defs`, keyed by `$defs`-relative JSON pointer -> variant labels.
+    pub variant_defs: BTreeMap<String, BTreeSet<String>>,
+    /// Inline variant nodes under root `properties` (not in `$defs`), if any.
+    pub root_inline_variants: BTreeSet<String>,
 }
 
 /// Numeric, string, and array constraints on a schema node.
@@ -38,8 +42,10 @@ pub struct Node {
     pub types: BTreeSet<String>,
     /// Property names unconditionally required on this object node.
     pub required: BTreeSet<String>,
-    /// Variant labels (`const`, `enum`, and `$ref` target names in `oneOf`/`anyOf`).
-    pub variants: BTreeSet<String>,
+    /// Value-level enum/const restrictions (`enum`, `const`, or `oneOf`/`anyOf` of `const`s).
+    pub enum_values: BTreeSet<String>,
+    /// Union branch labels from multi-branch `oneOf`/`anyOf` (excluding `null`).
+    pub union_variants: BTreeSet<String>,
     /// Single `const` value when the node is a constant (not a union of variants).
     pub const_value: Option<Value>,
     /// Value/length/pattern constraints.
@@ -81,6 +87,14 @@ pub fn normalize(schema: &Value) -> NormalizedSchema {
         &mut visited,
         &mut normalized,
     );
+    if let Some(defs_val) = schema.get("$defs") {
+        collect_variant_defs(defs_val, "", &mut normalized.variant_defs);
+    }
+    if let Some(props_val) = schema.get("properties") {
+        let mut root_variants = BTreeMap::new();
+        collect_variant_defs(props_val, "", &mut root_variants);
+        normalized.root_inline_variants = root_variants.into_keys().collect();
+    }
     normalized
 }
 
@@ -195,13 +209,15 @@ fn record_node_metadata(raw: &Value, node: &mut Node) {
 
     if let Some(values) = raw.get("enum").and_then(Value::as_array) {
         for v in values {
-            let _ = node.variants.insert(format_variant_value(v));
+            let _ = node.enum_values.insert(format_variant_value(v));
+            let _ = node.types.insert(json_value_type(v).to_owned());
         }
     }
 
     if let Some(c) = raw.get("const") {
-        let _ = node.variants.insert(format_variant_value(c));
-        if node.const_value.is_none() && node.variants.len() == 1 {
+        let _ = node.enum_values.insert(format_variant_value(c));
+        let _ = node.types.insert(json_value_type(c).to_owned());
+        if node.const_value.is_none() && node.enum_values.len() == 1 {
             node.const_value = Some(c.clone());
         } else {
             node.const_value = None;
@@ -246,14 +262,58 @@ fn record_union_variants(branches: &[Value], node: &mut Node) {
     node.const_value = None;
     for branch in non_null {
         if let Some(c) = branch.get("const") {
-            let _ = node.variants.insert(format_variant_value(c));
-        } else if let Some(ref_str) = branch.get("$ref").and_then(Value::as_str) {
-            let name = ref_str.rsplit('/').next().unwrap_or(ref_str);
-            let _ = node.variants.insert(name.to_owned());
-        } else if let Some(ty) = branch.get("type").and_then(Value::as_str) {
-            let _ = node.variants.insert(ty.to_owned());
+            let _ = node.enum_values.insert(format_variant_value(c));
+        }
+        let _ = node.union_variants.insert(extract_branch_label(branch, 0));
+    }
+}
+
+/// Produces a stable label for a `oneOf`/`anyOf` branch, distinguishing tagged and inline objects
+/// and typed arrays instead of collapsing them to `"object"` or `"array"`.
+fn extract_branch_label(branch: &Value, depth: usize) -> String {
+    if depth > 8 {
+        return "...".to_owned();
+    }
+    if let Some(c) = branch.get("const") {
+        return format_variant_value(c);
+    }
+    if let Some(ref_str) = branch.get("$ref").and_then(Value::as_str) {
+        return ref_str.rsplit('/').next().unwrap_or(ref_str).to_owned();
+    }
+    if let Some(props) = branch.get("properties").and_then(Value::as_object) {
+        let mut tags: Vec<String> = props
+            .iter()
+            .filter_map(|(k, v)| {
+                v.get("const")
+                    .map(|c| format!("{k}={}", format_variant_value(c)))
+            })
+            .collect();
+        tags.sort();
+        if !tags.is_empty() {
+            return format!("object({})", tags.join(","));
+        }
+        let mut keys: Vec<String> = branch
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|req| {
+                req.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_else(|| props.keys().cloned().collect());
+        keys.sort();
+        if !keys.is_empty() {
+            return format!("object{{{}}}", keys.join(","));
         }
     }
+    if let Some(items) = branch.get("items") {
+        return format!("array<{}>", extract_branch_label(items, depth + 1));
+    }
+    if let Some(ty) = branch.get("type").and_then(Value::as_str) {
+        return ty.to_owned();
+    }
+    branch.to_string()
 }
 
 fn is_null_branch(raw: &Value, defs: &serde_json::Map<String, Value>) -> bool {
@@ -404,6 +464,74 @@ fn format_variant_value(value: &Value) -> String {
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| value.to_string())
+}
+
+fn json_value_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Collects `$defs`-relative locations of variant nodes (excluding `Option`-style nullable wrappers)
+/// along with their variant labels.
+fn collect_variant_defs(
+    node: &Value,
+    location: &str,
+    out: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    match node {
+        Value::Object(obj) => {
+            let branches = obj
+                .get("oneOf")
+                .or_else(|| obj.get("anyOf"))
+                .or_else(|| obj.get("enum"))
+                .and_then(Value::as_array);
+            if let Some(branches) = branches {
+                let non_null: Vec<&Value> = branches
+                    .iter()
+                    .filter(|b| b.get("type") != Some(&Value::String("null".to_owned())))
+                    .collect();
+                if non_null.len() > 1 {
+                    let labels = extract_variant_labels(node);
+                    let _ = out.insert(location.to_owned(), labels);
+                }
+            }
+            for (key, child) in obj {
+                let child_location = if location.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{location}/{key}")
+                };
+                collect_variant_defs(child, &child_location, out);
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                collect_variant_defs(item, &format!("{location}/{i}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_variant_labels(node: &Value) -> BTreeSet<String> {
+    if let Some(values) = node.get("enum").and_then(Value::as_array) {
+        return values.iter().map(format_variant_value).collect();
+    }
+    node.get("oneOf")
+        .or_else(|| node.get("anyOf"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|b| b.get("type") != Some(&Value::String("null".to_owned())))
+        .map(|branch| extract_branch_label(branch, 0))
+        .collect()
 }
 
 #[cfg(test)]
@@ -562,5 +690,39 @@ mod tests {
             BTreeSet::from(["x".to_owned()])
         );
         assert_eq!(norm.nodes["outer.inner"].closed, Some(true));
+    }
+
+    #[test]
+    fn test_normalize_variant_defs_and_tagged_labels() {
+        let schema = json!({
+            "$defs": {
+                "Tagged": {
+                    "oneOf": [
+                        { "type": "object", "properties": { "reason": { "const": "renamed" } } },
+                        { "type": "object", "properties": { "reason": { "const": "obsoleted" } } }
+                    ]
+                },
+                "NullableWrapper": {
+                    "anyOf": [
+                        { "$ref": "#/$defs/Tagged" },
+                        { "type": "null" }
+                    ]
+                }
+            },
+            "properties": {
+                "inline_enum": { "enum": ["a", "b"] },
+                "tagged": { "$ref": "#/$defs/NullableWrapper" }
+            }
+        });
+        let norm = normalize(&schema);
+        assert_eq!(
+            norm.variant_defs.get("Tagged"),
+            Some(&BTreeSet::from([
+                "object(reason=obsoleted)".to_owned(),
+                "object(reason=renamed)".to_owned(),
+            ]))
+        );
+        assert!(!norm.variant_defs.contains_key("NullableWrapper"));
+        assert!(norm.root_inline_variants.contains("inline_enum"));
     }
 }

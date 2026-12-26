@@ -10,7 +10,7 @@ use crate::git::{read_files_at_tag, remote_tags};
 use anyhow::{bail, Context};
 use assert_cmd::Command;
 use model::normalize;
-use rules::{failing_findings, run_rules, Finding, Severity};
+use rules::{failing_findings, run_rules, Finding, SchemaKind, Severity};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -32,6 +32,7 @@ struct SchemaCheck {
     repo_path: &'static str,
     name: &'static str,
     bump: &'static str,
+    kind: SchemaKind,
     version_source: VersionSource,
 }
 
@@ -41,6 +42,7 @@ const CHECKS: &[SchemaCheck] = &[
         repo_path: "schemas/publication-manifest.v2.json",
         name: "PublicationManifestV2",
         bump: "PUBLICATION_MANIFEST_FILE_FORMAT (weaver_semconv)",
+        kind: SchemaKind::Output,
         version_source: VersionSource::SchemaConst,
     },
     SchemaCheck {
@@ -48,6 +50,7 @@ const CHECKS: &[SchemaCheck] = &[
         repo_path: "schemas/definition-manifest.v2.json",
         name: "DefinitionManifestV2",
         bump: "DEFINITION_MINOR_VERSION / DEFINITION_MANIFEST_FILE_FORMAT (weaver_semconv)",
+        kind: SchemaKind::Input,
         version_source: VersionSource::DefinitionMinor("definition_manifest"),
     },
     SchemaCheck {
@@ -55,6 +58,7 @@ const CHECKS: &[SchemaCheck] = &[
         repo_path: "schemas/semconv.schema.v2.json",
         name: "SemconvDefinitionV2",
         bump: "DEFINITION_MINOR_VERSION (weaver_semconv)",
+        kind: SchemaKind::Input,
         version_source: VersionSource::DefinitionMinor("definition"),
     },
     SchemaCheck {
@@ -62,6 +66,7 @@ const CHECKS: &[SchemaCheck] = &[
         repo_path: "schemas/semconv.resolved.v2.json",
         name: "ResolvedRegistryV2",
         bump: "V2_RESOLVED_FILE_FORMAT (weaver_resolved_schema)",
+        kind: SchemaKind::Output,
         version_source: VersionSource::SchemaConst,
     },
     SchemaCheck {
@@ -69,6 +74,7 @@ const CHECKS: &[SchemaCheck] = &[
         repo_path: "schemas/semconv.materialized.v2.json",
         name: "MaterializedRegistryV2",
         bump: "none: the materialized registry has no `file_format`",
+        kind: SchemaKind::Output,
         version_source: VersionSource::SchemaConst,
     },
 ];
@@ -204,7 +210,7 @@ pub fn run() -> anyhow::Result<()> {
             current_ver,
         );
 
-        let findings = run_rules(&normalize(&baseline), &normalize(&current));
+        let findings = run_rules(&normalize(&baseline), &normalize(&current), check.kind);
         let failing = failing_findings(findings, baseline_ver, current_ver);
 
         if failing.is_empty() {

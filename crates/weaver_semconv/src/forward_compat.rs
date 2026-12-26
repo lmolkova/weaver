@@ -146,6 +146,29 @@ pub(crate) const VARIANT_POLICIES: &[(&str, Policy)] = &[
     ),
 ];
 
+/// Public classification of a variant type's forward-compatibility policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariantPolicyKind {
+    /// New variants are allowed in a minor version with a defined fallback.
+    Open,
+    /// New variants require a major version.
+    Closed,
+    /// Variants are a subset of another enum and degrade with it.
+    PartOf(&'static str),
+}
+
+/// Returns `(def_pointer, kind)` for every entry in [`VARIANT_POLICIES`].
+pub fn variant_policy_kinds() -> impl Iterator<Item = (&'static str, VariantPolicyKind)> {
+    VARIANT_POLICIES.iter().map(|(location, policy)| {
+        let kind = match policy {
+            Policy::Open(_) => VariantPolicyKind::Open,
+            Policy::Closed(_) => VariantPolicyKind::Closed,
+            Policy::PartOf(parent) => VariantPolicyKind::PartOf(parent),
+        };
+        (*location, kind)
+    })
+}
+
 /// Schema keyword holding the index of a node's entry in [`VARIANT_POLICIES`].
 const POLICY_KEYWORD: &str = "x-weaver-variant-policy";
 
