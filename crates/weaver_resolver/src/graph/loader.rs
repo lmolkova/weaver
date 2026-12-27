@@ -6,7 +6,6 @@ use itertools::Itertools;
 use lru::LruCache;
 use rayon::iter::ParallelIterator;
 use rayon::iter::{IntoParallelIterator, ParallelBridge};
-use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Display};
@@ -631,11 +630,41 @@ fn load_resolved_repository(
     direct_dependencies: Vec<SchemaUrl>,
     max_yaml_file_size: Option<u64>,
 ) -> WResult<LoadedSemconvRegistry, Error> {
-    let schema: V2Schema = match from_vdir(path, vdir_loader, max_yaml_file_size) {
+    load_resolved_repository_with_strict(
+        path,
+        vdir_loader,
+        direct_dependencies,
+        max_yaml_file_size,
+        weaver_semconv::forward_compat::is_strict_mode_enabled(),
+    )
+}
+
+fn load_resolved_repository_with_strict(
+    path: &VirtualDirectoryPath,
+    vdir_loader: &VirtualDirectoryLoader,
+    direct_dependencies: Vec<SchemaUrl>,
+    max_yaml_file_size: Option<u64>,
+    strict: bool,
+) -> WResult<LoadedSemconvRegistry, Error> {
+    let mut semconv_warnings = vec![];
+    let schema: V2Schema = match load_resolved_schema_from_vdir(
+        path,
+        vdir_loader,
+        max_yaml_file_size,
+        strict,
+        &mut semconv_warnings,
+    ) {
         Ok(resolved) => resolved,
         Err(err) => return WResult::FatalErr(err),
     };
-    let warnings = removed_requirement_level_warnings(&schema, &path.to_string());
+    let mut warnings: Vec<Error> = semconv_warnings
+        .into_iter()
+        .map(Error::FailToResolveDefinition)
+        .collect();
+    warnings.extend(removed_requirement_level_warnings(
+        &schema,
+        &path.to_string(),
+    ));
 
     let catalog_len = schema.attribute_catalog.len();
     let deps_len = schema.dependencies.len();
@@ -950,12 +979,15 @@ fn removed_requirement_level_warnings(schema: &V2Schema, path_or_url: &str) -> V
         .collect()
 }
 
-/// Deserializes a value from a file in the given virtual directory path, enforcing `max_yaml_file_size`.
-fn from_vdir<T: DeserializeOwned>(
+/// Deserializes a V2 resolved telemetry schema from a file in the given virtual directory path,
+/// enforcing `max_yaml_file_size` and forward-compatibility rules.
+fn load_resolved_schema_from_vdir(
     f: &VirtualDirectoryPath,
     vdir_loader: &VirtualDirectoryLoader,
     max_yaml_file_size: Option<u64>,
-) -> Result<T, Error> {
+    strict: bool,
+    warnings: &mut Vec<weaver_semconv::Error>,
+) -> Result<V2Schema, Error> {
     let path = vdir_loader.open(f).map_err(|e| Error::InvalidUrl {
         url: f.to_string(),
         error: format!("Invalid weaver path reference: {e}"),
@@ -982,8 +1014,26 @@ fn from_vdir<T: DeserializeOwned>(
             ));
         }
     };
-    serde_saphyr::from_str(&raw_yaml).map_err(|e| Error::ConversionError {
-        message: format!("Unable to read resolved schema: {e}"),
+    let value: serde_json::Value =
+        serde_saphyr::from_str(&raw_yaml).map_err(|e| Error::ConversionError {
+            message: format!("Unable to read resolved schema: {e}"),
+        })?;
+    V2Schema::from_value_with_strict_and_deserializer(
+        value,
+        &f.to_string(),
+        strict,
+        warnings,
+        |v, was_pruned| {
+            if was_pruned {
+                let json = serde_json::to_string(v).map_err(|e| e.to_string())?;
+                serde_saphyr::from_str(&json).map_err(|e| e.to_string())
+            } else {
+                serde_saphyr::from_str(&raw_yaml).map_err(|e| e.to_string())
+            }
+        },
+    )
+    .map_err(|message| Error::ConversionError {
+        message: format!("Unable to read resolved schema: {message}"),
     })
 }
 
@@ -1434,7 +1484,7 @@ mod tests {
 
     #[test]
     fn test_load_resolved_repository_accepts_newer_minor() {
-        let schema = r#"{"file_format":"resolved/2.1","schema_url":"https://example.com/v2","attribute_catalog":[],
+        let schema = r#"{"file_format":"resolved/2.1","schema_url":"https://example.com/v2","future_section":[],"attribute_catalog":[],
             "registry":{"attributes":[],"attribute_groups":[],"spans":[],"metrics":[],"events":[],"entities":[]},
             "refinements":{"spans":[],"metrics":[],"events":[],"entities":[]}}"#;
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1443,16 +1493,69 @@ mod tests {
         let path = VirtualDirectoryPath::LocalFolder {
             path: file_path.to_str().unwrap().to_owned(),
         };
-        let result = load_resolved_repository(
+        let (_, warnings) = load_resolved_repository_with_strict(
             &path,
             &VirtualDirectoryLoader::new(),
             vec![],
             Some(weaver_semconv::DEFAULT_MAX_YAML_FILE_BYTES),
-        );
+            false,
+        )
+        .into_result_with_non_fatal()
+        .expect("resolved/2.1 should load leniently");
         assert!(
-            !matches!(result, WResult::FatalErr(_)),
-            "resolved/2.1 should load"
+            matches!(
+                warnings.as_slice(),
+                [Error::FailToResolveDefinition(
+                    weaver_semconv::Error::IgnoredNewerFormatContent {
+                        file_format,
+                        detail,
+                        ..
+                    }
+                )] if file_format == "resolved/2.1" && detail == "future_section"
+            ),
+            "expected IgnoredNewerFormatContent warning, got: {warnings:?}"
         );
+
+        assert!(
+            matches!(
+                load_resolved_repository_with_strict(
+                    &path,
+                    &VirtualDirectoryLoader::new(),
+                    vec![],
+                    Some(weaver_semconv::DEFAULT_MAX_YAML_FILE_BYTES),
+                    true,
+                ),
+                WResult::FatalErr(Error::ConversionError { .. })
+            ),
+            "strict mode must reject unknown fields in resolved/2.1"
+        );
+    }
+
+    #[test]
+    fn test_load_resolved_repository_rejects_unsupported_major() {
+        let schema = r#"{"file_format":"resolved/3.0","schema_url":123}"#;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("schema.json");
+        std::fs::write(&file_path, schema).unwrap();
+        let path = VirtualDirectoryPath::LocalFolder {
+            path: file_path.to_str().unwrap().to_owned(),
+        };
+        match load_resolved_repository_with_strict(
+            &path,
+            &VirtualDirectoryLoader::new(),
+            vec![],
+            Some(weaver_semconv::DEFAULT_MAX_YAML_FILE_BYTES),
+            false,
+        ) {
+            WResult::FatalErr(Error::ConversionError { message }) => {
+                assert!(
+                    message.contains("Unsupported file_format 'resolved/3.0'"),
+                    "{message}"
+                );
+            }
+            WResult::FatalErr(e) => panic!("expected ConversionError for resolved/3.0, got {e:?}"),
+            _ => panic!("expected FatalErr for resolved/3.0, got Ok"),
+        }
     }
 
     #[test]

@@ -312,6 +312,38 @@ fn definition_manifest_schema() -> &'static serde_json::Value {
     SCHEMA.get_or_init(|| annotate_schema(definition_manifest_raw_schema().clone()))
 }
 
+/// Returns the JSON schema of the publication manifest with closed objects for unknown-field checks.
+fn publication_manifest_raw_schema() -> &'static serde_json::Value {
+    static SCHEMA: OnceLock<serde_json::Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let mut schema = serde_json::to_value(schema_for!(PublicationRegistryManifest))
+            .expect("Failed to serialize publication manifest schema");
+        close_schema_objects(&mut schema, &["", "/$defs/Dependency"]);
+        // `file_format` is validated before pruning; remove its `const` so newer minor values
+        // don't look like a mismatched discriminator at the root.
+        if let Some(ff) = schema
+            .pointer_mut("/properties/file_format")
+            .and_then(|v| v.as_object_mut())
+        {
+            _ = ff.remove("const");
+        }
+        // Accept deprecated `#[serde(alias = "resolved_schema_uri")]` without flagging it as unknown.
+        if let Some(props) = schema.get_mut("properties").and_then(|p| p.as_object_mut()) {
+            _ = props.insert(
+                "resolved_schema_uri".to_owned(),
+                serde_json::json!({ "type": "string" }),
+            );
+        }
+        schema
+    })
+}
+
+/// Returns the JSON schema of the publication manifest annotated with open-enum fallbacks.
+fn publication_manifest_schema() -> &'static serde_json::Value {
+    static SCHEMA: OnceLock<serde_json::Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| annotate_schema(publication_manifest_raw_schema().clone()))
+}
+
 /// A registry manifest that can be either a definition or a publication manifest (version 2).
 ///
 /// The `file_format` field is the discriminator:
@@ -383,11 +415,65 @@ impl RegistryManifest {
         };
         let value: serde_json::Value =
             serde_saphyr::from_str(&raw_yaml).map_err(|e| invalid(&e))?;
-        let file_format = value.get("file_format").and_then(serde_json::Value::as_str);
+        let file_format = match value.get("file_format") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s.as_str()),
+            Some(other) => {
+                return Err(invalid(&format!(
+                    "invalid type for `file_format`: expected string, got {other}"
+                )));
+            }
+        };
         let definition_minor = match file_format {
             None => Some(0),
             Some(f) => parse_v2_minor(f, "definition_manifest"),
         };
+        let publication_minor = file_format.and_then(|f| parse_v2_minor(f, "manifest"));
+
+        if definition_minor.is_none() && publication_minor.is_none() {
+            let fmt = file_format.unwrap_or("unknown");
+            return Err(InvalidRegistryManifest {
+                path: manifest_path_buf,
+                error: format!(
+                    "Unknown file_format '{fmt}'. Expected '{DEFINITION_MANIFEST_FILE_FORMAT}' or '{PUBLICATION_MANIFEST_FILE_FORMAT}'."
+                ),
+            });
+        }
+
+        if let Some(minor) = publication_minor {
+            let invalid_pub = |e: &dyn std::fmt::Display| Error::InvalidPublicationManifest {
+                path: manifest_path_buf.clone(),
+                details: e.to_string(),
+            };
+            if !strict && minor > DEFINITION_MINOR_VERSION {
+                let mut pruned = value;
+                let ignored = prune_unknown(&mut pruned, publication_manifest_schema());
+                let raw: RawManifestFields =
+                    serde_json::from_value(pruned).map_err(|e| invalid_pub(&e))?;
+                let manifest = raw.into_manifest(&manifest_path_buf, nfes)?;
+                for detail in ignored {
+                    nfes.push(Error::IgnoredNewerFormatContent {
+                        path: manifest_path_buf.display().to_string(),
+                        file_format: format!("manifest/2.{minor}"),
+                        detail,
+                    });
+                }
+                return Ok(manifest);
+            }
+
+            let raw: RawManifestFields =
+                serde_saphyr::from_str(&raw_yaml).map_err(|e| invalid_pub(&e))?;
+            let manifest = raw.into_manifest(&manifest_path_buf, nfes)?;
+            let mut value = value;
+            let unknown = prune_unknown(&mut value, publication_manifest_raw_schema());
+            if !unknown.is_empty() {
+                return Err(invalid_pub(&format!(
+                    "unknown field(s): {}",
+                    unknown.join(", ")
+                )));
+            }
+            return Ok(manifest);
+        }
 
         if let Some(minor) = definition_minor.filter(|m| !strict && *m > DEFINITION_MINOR_VERSION) {
             // Written for a newer minor: drop what this build doesn't know.
@@ -1106,14 +1192,167 @@ semconv_version: "1.0.0"
     }
 
     #[test]
-    fn test_publication_manifest_still_tolerates_unknown_fields() {
+    fn test_publication_manifest_known_minor_rejects_unknown_fields() {
         let mut nfes = vec![];
-        let manifest = manifest_from_yaml(
-            "file_format: manifest/2.0\nschema_url: https://example.com/schemas/1.0.0\nresolved_registry_uri: r.yaml\nfuture: x\n",
+        let err = manifest_from_yaml(
+            "file_format: manifest/2.0\nschema_url: https://example.com/schemas/1.0.0\nresolved_registry_uri: r.yaml\nfuture: x\ndependencies:\n  - schema_url: https://example.com/dep/1.0.0\n    future: x\n",
             &mut nfes,
         )
-        .expect("publication manifest loads");
-        assert!(matches!(manifest, RegistryManifest::Publication(_)));
-        assert!(nfes.is_empty(), "{nfes:?}");
+        .expect_err("supported minor publication manifest must reject unknown fields");
+        assert!(
+            matches!(err, Error::InvalidPublicationManifest { ref details, .. }
+                if details.contains("unknown field(s): future, dependencies[0].future")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_publication_manifest_newer_minor_ignores_unknown_fields_and_applies_fallbacks() {
+        let mut nfes = vec![];
+        let manifest = manifest_from_yaml(
+            "file_format: manifest/2.3\nschema_url: https://example.com/schemas/1.0.0\nresolved_registry_uri: r.yaml\nstability: mature\nfuture: x\ndependencies:\n  - schema_url: https://example.com/dep/1.0.0\n    future: x\n",
+            &mut nfes,
+        )
+        .expect("newer minor publication manifest loads");
+        let RegistryManifest::Publication(pubm) = manifest else {
+            panic!("expected Publication variant");
+        };
+        assert_eq!(pubm.stability, Stability::Development);
+        assert_eq!(pubm.dependencies.len(), 1);
+        let details: Vec<(&str, &str)> = nfes
+            .iter()
+            .map(|e| match e {
+                Error::IgnoredNewerFormatContent {
+                    file_format,
+                    detail,
+                    ..
+                } => (file_format.as_str(), detail.as_str()),
+                other => panic!("unexpected warning: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            details,
+            vec![
+                ("manifest/2.3", "future"),
+                ("manifest/2.3", "dependencies[0].future"),
+                ("manifest/2.3", "stability: \"mature\" -> \"development\""),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_publication_manifest_strict_mode_validates_newer_minor_strictly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let with_unknown = dir.path().join("unknown.yaml");
+        std::fs::write(
+            &with_unknown,
+            "file_format: manifest/2.1\nschema_url: https://example.com/schemas/1.0.0\nresolved_registry_uri: r.yaml\nfuture: x\n",
+        )
+        .expect("write manifest");
+        let mut nfes = vec![];
+        let err =
+            RegistryManifest::try_from_file_with_options(&with_unknown, &mut nfes, None, true)
+                .expect_err("strict mode must reject unknown fields in newer minor manifest");
+        assert!(
+            err.to_string().contains("unknown field(s): future"),
+            "{err}"
+        );
+
+        let with_unknown_stability = dir.path().join("stability.yaml");
+        std::fs::write(
+            &with_unknown_stability,
+            "file_format: manifest/2.1\nschema_url: https://example.com/schemas/1.0.0\nresolved_registry_uri: r.yaml\nstability: mature\n",
+        )
+        .expect("write manifest");
+        assert!(
+            RegistryManifest::try_from_file_with_options(
+                &with_unknown_stability,
+                &mut nfes,
+                None,
+                true
+            )
+            .is_err(),
+            "strict mode must reject unknown stability variant in newer minor manifest"
+        );
+
+        let known_only = dir.path().join("known.yaml");
+        std::fs::write(
+            &known_only,
+            "file_format: manifest/2.1\nschema_url: https://example.com/schemas/1.0.0\nresolved_registry_uri: r.yaml\n",
+        )
+        .expect("write known manifest");
+        assert!(
+            RegistryManifest::try_from_file_with_options(&known_only, &mut nfes, None, true)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_publication_manifest_unsupported_major_rejected_before_deserialization() {
+        let mut nfes = vec![];
+        // Even with invalid field types/values, unsupported major version is rejected first.
+        let err = manifest_from_yaml(
+            "file_format: manifest/3.0\nschema_url: 123\nstability: future\n",
+            &mut nfes,
+        )
+        .expect_err("manifest/3.0 must fail");
+        assert!(
+            err.to_string()
+                .contains("Unknown file_format 'manifest/3.0'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_publication_manifest_serializer_omits_empty_optionals_and_writes_defaults() {
+        let schema_url: SchemaUrl = "https://example.com/schemas/1.0.0"
+            .try_into()
+            .expect("valid schema url");
+        let manifest = PublicationRegistryManifest {
+            file_format: PUBLICATION_MANIFEST_FILE_FORMAT.to_owned(),
+            schema_url,
+            resolved_registry_uri: "resolved.yaml".to_owned(),
+            description: None,
+            dependencies: vec![],
+            stability: Stability::Development,
+        };
+        let serialized = serde_json::to_value(&manifest).expect("serialize publication manifest");
+        let obj = serialized.as_object().expect("manifest is an object");
+        let schema = serde_json::to_value(schema_for!(PublicationRegistryManifest))
+            .expect("serialize publication manifest schema");
+        let props = schema["properties"].as_object().expect("schema properties");
+        let required: std::collections::HashSet<&str> = schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+
+        // Optional null/empty properties are omitted.
+        assert!(!obj.contains_key("description"));
+        assert!(!obj.contains_key("dependencies"));
+        for (key, val) in obj {
+            if !required.contains(key.as_str()) {
+                assert!(
+                    !val.is_null()
+                        && !val.as_array().is_some_and(Vec::is_empty)
+                        && !val.as_object().is_some_and(serde_json::Map::is_empty),
+                    "optional property `{key}` serialized as null/empty: {val}"
+                );
+            }
+        }
+        // Properties with a documented default are always written.
+        for (key, prop_schema) in props {
+            if prop_schema.get("default").is_some() {
+                assert!(
+                    obj.contains_key(key),
+                    "property `{key}` has a documented default in schema but was omitted"
+                );
+            }
+        }
+        assert_eq!(
+            obj.get("stability"),
+            Some(&serde_json::json!("development"))
+        );
     }
 }

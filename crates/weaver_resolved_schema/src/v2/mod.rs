@@ -3,10 +3,20 @@
 //! Version 2 of semantic convention schema.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::OnceLock;
 
-use schemars::JsonSchema;
+use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
-use weaver_semconv::{schema_url::SchemaUrl, v2::deprecated::Deprecated, v2::CommonFields};
+use serde_json::Value;
+use weaver_semconv::{
+    forward_compat::{
+        annotate_schema, check_recognized_annotations, close_schema_objects,
+        is_strict_mode_enabled, parse_v2_minor, prune_unknown, DEFINITION_MINOR_VERSION,
+    },
+    schema_url::SchemaUrl,
+    v2::deprecated::Deprecated,
+    v2::CommonFields,
+};
 use weaver_version::v2::{RegistryChanges, SchemaChanges, SchemaItemChange};
 
 use crate::v2::{
@@ -54,7 +64,142 @@ pub struct ResolvedTelemetrySchema {
     pub dependencies: BTreeSet<SchemaUrl>,
 }
 
+/// Returns the JSON schema of [`ResolvedTelemetrySchema`] with closed objects for
+/// unknown-field detection and `requirement_level` allowed for legacy published schemas.
+fn resolved_raw_schema() -> &'static Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let mut schema = serde_json::to_value(schema_for!(ResolvedTelemetrySchema))
+            .expect("Failed to serialize resolved telemetry schema");
+        close_schema_objects(
+            &mut schema,
+            &[
+                "/$defs/EntityRefinement",
+                "/$defs/EventRefinement",
+                "/$defs/MetricRefinement",
+                "/$defs/SpanRefinement",
+                "/$defs/Provenance",
+            ],
+        );
+        // `file_format` is validated before pruning; remove its `const` so newer minor values
+        // don't look like a mismatched discriminator at the root.
+        if let Some(ff) = schema
+            .pointer_mut("/properties/file_format")
+            .and_then(Value::as_object_mut)
+        {
+            _ = ff.remove("const");
+        }
+        for def in [
+            "Entity",
+            "Event",
+            "Metric",
+            "Span",
+            "EntityRefinement",
+            "EventRefinement",
+            "MetricRefinement",
+            "SpanRefinement",
+        ] {
+            if let Some(props) = schema
+                .pointer_mut(&format!("/$defs/{def}/properties"))
+                .and_then(Value::as_object_mut)
+            {
+                _ = props.insert("requirement_level".to_owned(), Value::Bool(true));
+            }
+        }
+        schema
+    })
+}
+
+/// Returns the JSON schema of [`ResolvedTelemetrySchema`] annotated with open-enum fallbacks.
+fn resolved_pruning_schema() -> &'static Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| annotate_schema(resolved_raw_schema().clone()))
+}
+
 impl ResolvedTelemetrySchema {
+    /// Deserializes a V2 resolved telemetry schema from a JSON/YAML value, applying forward
+    /// compatibility rules for newer minor versions unless strict mode is enabled.
+    pub fn from_value(
+        value: Value,
+        path_or_url: &str,
+        warnings: &mut Vec<weaver_semconv::Error>,
+    ) -> Result<Self, String> {
+        Self::from_value_with_strict(value, path_or_url, is_strict_mode_enabled(), warnings)
+    }
+
+    /// Deserializes a V2 resolved telemetry schema from a JSON/YAML value with an explicit
+    /// `strict` override.
+    pub fn from_value_with_strict(
+        value: Value,
+        path_or_url: &str,
+        strict: bool,
+        warnings: &mut Vec<weaver_semconv::Error>,
+    ) -> Result<Self, String> {
+        Self::from_value_with_strict_and_deserializer(
+            value,
+            path_or_url,
+            strict,
+            warnings,
+            |v, _| serde_json::from_value(v.clone()).map_err(|e| e.to_string()),
+        )
+    }
+
+    /// Deserializes a V2 resolved telemetry schema from a JSON/YAML value with an explicit
+    /// `strict` override and custom deserializer (allowing YAML-aware deserialization).
+    pub fn from_value_with_strict_and_deserializer<F>(
+        mut value: Value,
+        path_or_url: &str,
+        strict: bool,
+        warnings: &mut Vec<weaver_semconv::Error>,
+        deserialize: F,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce(&Value, bool) -> Result<Self, String>,
+    {
+        let file_format = match value.get("file_format") {
+            Some(Value::String(s)) => s.as_str(),
+            Some(other) => {
+                return Err(format!(
+                    "invalid type for `file_format`: expected string, got {other}"
+                ));
+            }
+            None => return Err("missing required field 'file_format'".to_owned()),
+        };
+        let minor = parse_v2_minor(file_format, "resolved").ok_or_else(|| {
+            format!("Unsupported file_format '{file_format}'. Expected 'resolved/2.<minor>'.")
+        })?;
+        let lenient = !strict && minor > DEFINITION_MINOR_VERSION;
+
+        let annotation_issues = check_recognized_annotations(&value);
+        if !annotation_issues.is_empty() && !lenient {
+            return Err(format!(
+                "Invalid recognized annotation(s): {}",
+                annotation_issues.join(", ")
+            ));
+        }
+
+        if lenient {
+            let ignored = prune_unknown(&mut value, resolved_pruning_schema());
+            let schema = deserialize(&value, !ignored.is_empty())?;
+            let declared_format = format!("resolved/2.{minor}");
+            for detail in annotation_issues.into_iter().chain(ignored) {
+                warnings.push(weaver_semconv::Error::IgnoredNewerFormatContent {
+                    path: path_or_url.to_owned(),
+                    file_format: declared_format.clone(),
+                    detail,
+                });
+            }
+            return Ok(schema);
+        }
+
+        let schema = deserialize(&value, false)?;
+        let unknown = prune_unknown(&mut value, resolved_raw_schema());
+        if !unknown.is_empty() {
+            return Err(format!("unknown field(s): {}", unknown.join(", ")));
+        }
+        Ok(schema)
+    }
+
     /// Statistics about this schema.
     pub fn stats(&self) -> Stats {
         Stats {
@@ -1108,5 +1253,501 @@ mod tests {
             },
             dependencies: BTreeSet::new(),
         }
+    }
+
+    #[test]
+    fn test_resolved_schema_every_variant_type_has_a_policy() {
+        let schema =
+            annotate_schema(serde_json::to_value(schema_for!(ResolvedTelemetrySchema)).unwrap());
+        let issues = weaver_semconv::forward_compat::check_schema_variant_policies(&schema);
+        assert!(issues.is_empty(), "{issues:#?}");
+    }
+
+    #[test]
+    fn test_from_value_unsupported_major_rejected_before_deserialization() {
+        let mut warnings = vec![];
+        // Even with missing required fields and invalid types, unsupported major fails first.
+        let err = ResolvedTelemetrySchema::from_value_with_strict(
+            serde_json::json!({ "file_format": "resolved/3.0", "schema_url": 123 }),
+            "resolved.yaml",
+            false,
+            &mut warnings,
+        )
+        .expect_err("resolved/3.0 must fail");
+        assert!(
+            err.contains("Unsupported file_format 'resolved/3.0'"),
+            "{err}"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn test_from_value_supported_minor_rejects_unknown_fields_and_bad_annotations() {
+        let with_unknown = serde_json::json!({
+            "file_format": "resolved/2.0",
+            "schema_url": "https://example.com/schemas/1.0.0",
+            "attribute_catalog": [],
+            "registry": {
+                "attributes": [],
+                "attribute_groups": [],
+                "spans": [],
+                "metrics": [],
+                "events": [],
+                "entities": []
+            },
+            "refinements": {
+                "spans": [],
+                "metrics": [],
+                "events": [],
+                "entities": []
+            },
+            "future_section": []
+        });
+        assert!(ResolvedTelemetrySchema::from_value_with_strict(
+            with_unknown,
+            "resolved.yaml",
+            false,
+            &mut vec![]
+        )
+        .is_err());
+
+        let with_unknown_provenance_field = serde_json::json!({
+            "file_format": "resolved/2.0",
+            "schema_url": "https://example.com/schemas/1.0.0",
+            "attribute_catalog": [{
+                "key": "a",
+                "type": "string",
+                "brief": "b",
+                "stability": "stable",
+                "provenance": { "future": 1 }
+            }],
+            "registry": {
+                "attributes": [0],
+                "attribute_groups": [],
+                "spans": [],
+                "metrics": [],
+                "events": [],
+                "entities": []
+            },
+            "refinements": {
+                "spans": [],
+                "metrics": [],
+                "events": [],
+                "entities": []
+            }
+        });
+        let err = ResolvedTelemetrySchema::from_value_with_strict(
+            with_unknown_provenance_field,
+            "resolved.yaml",
+            false,
+            &mut vec![],
+        )
+        .expect_err("unknown field in provenance must fail on supported minor");
+        assert!(
+            err.contains("attribute_catalog[0].provenance.future"),
+            "{err}"
+        );
+
+        let with_bad_annotation = serde_json::json!({
+            "file_format": "resolved/2.0",
+            "schema_url": "https://example.com/schemas/1.0.0",
+            "attribute_catalog": [{
+                "key": "a",
+                "type": "string",
+                "brief": "b",
+                "stability": "stable",
+                "annotations": {
+                    "dependency_resolution": { "exclude": "yes" }
+                }
+            }],
+            "registry": {
+                "attributes": [0],
+                "attribute_groups": [],
+                "spans": [],
+                "metrics": [],
+                "events": [],
+                "entities": []
+            },
+            "refinements": {
+                "spans": [],
+                "metrics": [],
+                "events": [],
+                "entities": []
+            }
+        });
+        let err = ResolvedTelemetrySchema::from_value_with_strict(
+            with_bad_annotation,
+            "resolved.yaml",
+            false,
+            &mut vec![],
+        )
+        .expect_err("invalid recognized annotation must fail on supported minor");
+        assert!(err.contains("Invalid recognized annotation"), "{err}");
+    }
+
+    #[test]
+    fn test_from_value_newer_minor_lenient_prunes_applies_fallbacks_and_warns() {
+        let value = serde_json::json!({
+            "file_format": "resolved/2.2",
+            "schema_url": "https://example.com/schemas/1.0.0",
+            "future_section": [1, 2],
+            "attribute_catalog": [{
+                "key": "a",
+                "type": "string[][]",
+                "brief": "b",
+                "stability": "mature",
+                "examples": {"future_examples": 1},
+                "deprecated": {"reason": "split", "split_into": ["x"]},
+                "provenance": {"future_prov": true},
+                "annotations": {
+                    "dependency_resolution": {"exclude": "yes", "future_flag": true},
+                    "custom": {"ok": 1}
+                },
+                "future_attr": 1
+            }],
+            "registry": {
+                "attributes": [0],
+                "attribute_groups": [],
+                "spans": [{
+                    "type": "s",
+                    "kind": "client",
+                    "brief": "b",
+                    "stability": "stable",
+                    "name": {
+                        "note": "n",
+                        "templates": [
+                            "{a}",
+                            {"pattern": "{a}", "parts": [{"type": "future"}]},
+                            {"future_template": 1}
+                        ]
+                    },
+                    "attributes": [{"base": 0, "requirement_level": "sometimes", "future": 1}],
+                    "entity_associations": [{"one_of": [{"type": "host"}, {"none_of": []}]}]
+                }],
+                "metrics": [],
+                "events": [],
+                "entities": []
+            },
+            "refinements": {
+                "spans": [{
+                    "id": "s.ref",
+                    "type": "s",
+                    "kind": "client",
+                    "brief": "b",
+                    "stability": "stable",
+                    "name": {"note": "n"},
+                    "future_refinement": true
+                }],
+                "metrics": [],
+                "events": [],
+                "entities": []
+            }
+        });
+        let mut warnings = vec![];
+        let schema = ResolvedTelemetrySchema::from_value_with_strict(
+            value.clone(),
+            "resolved.yaml",
+            false,
+            &mut warnings,
+        )
+        .expect("newer minor resolved schema loads leniently");
+
+        assert_eq!(schema.attribute_catalog.len(), 1);
+        assert_eq!(
+            schema.attribute_catalog[0].common.stability,
+            Stability::Development
+        );
+        assert_eq!(schema.registry.spans[0].name.templates.len(), 1);
+        assert!(schema.registry.spans[0].entity_associations.is_empty());
+
+        let mut details: Vec<(&str, &str)> = warnings
+            .iter()
+            .map(|e| match e {
+                weaver_semconv::Error::IgnoredNewerFormatContent {
+                    file_format,
+                    detail,
+                    ..
+                } => (file_format.as_str(), detail.as_str()),
+                other => panic!("unexpected warning: {other:?}"),
+            })
+            .collect();
+        details.sort();
+        assert_eq!(
+            details,
+            vec![
+                (
+                    "resolved/2.2",
+                    "attribute_catalog[0].annotations.dependency_resolution.exclude: expected boolean"
+                ),
+                (
+                    "resolved/2.2",
+                    "attribute_catalog[0].annotations.dependency_resolution.future_flag: unknown annotation property"
+                ),
+                (
+                    "resolved/2.2",
+                    "attribute_catalog[0].deprecated.reason: \"split\" -> \"uncategorized\""
+                ),
+                ("resolved/2.2", "attribute_catalog[0].deprecated.split_into"),
+                (
+                    "resolved/2.2",
+                    "attribute_catalog[0].examples: dropped unknown variant"
+                ),
+                ("resolved/2.2", "attribute_catalog[0].future_attr"),
+                ("resolved/2.2", "attribute_catalog[0].provenance.future_prov"),
+                (
+                    "resolved/2.2",
+                    "attribute_catalog[0].stability: \"mature\" -> \"development\""
+                ),
+                (
+                    "resolved/2.2",
+                    "attribute_catalog[0].type: \"string[][]\" -> \"any\""
+                ),
+                ("resolved/2.2", "future_section"),
+                ("resolved/2.2", "refinements.spans[0].future_refinement"),
+                ("resolved/2.2", "registry.spans[0].attributes[0].future"),
+                (
+                    "resolved/2.2",
+                    "registry.spans[0].attributes[0].requirement_level: \"sometimes\" -> \"opt_in\""
+                ),
+                (
+                    "resolved/2.2",
+                    "registry.spans[0].entity_associations: dropped, unknown variant at registry.spans[0].entity_associations[0].one_of[1]"
+                ),
+                (
+                    "resolved/2.2",
+                    "registry.spans[0].name.templates[1]: dropped, unknown variant at registry.spans[0].name.templates[1].parts[0]"
+                ),
+                (
+                    "resolved/2.2",
+                    "registry.spans[0].name.templates[2]: dropped unknown variant"
+                ),
+            ]
+        );
+
+        // Strict mode rejects the same newer minor payload.
+        let mut strict_warnings = vec![];
+        assert!(ResolvedTelemetrySchema::from_value_with_strict(
+            value,
+            "resolved.yaml",
+            true,
+            &mut strict_warnings
+        )
+        .is_err());
+        assert!(strict_warnings.is_empty());
+    }
+
+    #[test]
+    fn test_from_value_newer_minor_still_fails_on_closed_enums_and_invalid_content() {
+        for invalid in [
+            // Closed enum: metric instrument
+            serde_json::json!({
+                "file_format": "resolved/2.1",
+                "schema_url": "https://example.com/schemas/1.0.0",
+                "attribute_catalog": [],
+                "registry": {
+                    "attributes": [],
+                    "attribute_groups": [],
+                    "spans": [],
+                    "metrics": [{
+                        "name": "m",
+                        "instrument": "future_instrument",
+                        "unit": "1",
+                        "brief": "b",
+                        "stability": "stable"
+                    }],
+                    "events": [],
+                    "entities": []
+                },
+                "refinements": {"spans": [], "metrics": [], "events": [], "entities": []}
+            }),
+            // Closed enum: span kind
+            serde_json::json!({
+                "file_format": "resolved/2.1",
+                "schema_url": "https://example.com/schemas/1.0.0",
+                "attribute_catalog": [],
+                "registry": {
+                    "attributes": [],
+                    "attribute_groups": [],
+                    "spans": [{
+                        "type": "s",
+                        "kind": "future_kind",
+                        "name": {"note": "n"},
+                        "brief": "b",
+                        "stability": "stable"
+                    }],
+                    "metrics": [],
+                    "events": [],
+                    "entities": []
+                },
+                "refinements": {"spans": [], "metrics": [], "events": [], "entities": []}
+            }),
+            // Invalid known content: missing required field `brief`
+            serde_json::json!({
+                "file_format": "resolved/2.1",
+                "schema_url": "https://example.com/schemas/1.0.0",
+                "attribute_catalog": [{
+                    "key": "a",
+                    "type": "string",
+                    "stability": "stable"
+                }],
+                "registry": {
+                    "attributes": [0],
+                    "attribute_groups": [],
+                    "spans": [],
+                    "metrics": [],
+                    "events": [],
+                    "entities": []
+                },
+                "refinements": {"spans": [], "metrics": [], "events": [], "entities": []}
+            }),
+        ] {
+            let mut warnings = vec![];
+            assert!(
+                ResolvedTelemetrySchema::from_value_with_strict(
+                    invalid.clone(),
+                    "resolved.yaml",
+                    false,
+                    &mut warnings
+                )
+                .is_err(),
+                "expected failure for {invalid}"
+            );
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+    }
+
+    #[test]
+    fn test_resolved_schema_serializer_omits_empty_optionals_and_writes_defaults() {
+        fn check_node(val: &Value, node_schema: &Value, root: &Value, path: &str) {
+            let resolved_schema = if let Some(r) = node_schema.get("$ref").and_then(Value::as_str) {
+                r.strip_prefix('#')
+                    .and_then(|ptr| root.pointer(ptr))
+                    .unwrap_or(node_schema)
+            } else {
+                node_schema
+            };
+            match val {
+                Value::Object(map) => {
+                    let Some(props) = resolved_schema.get("properties").and_then(Value::as_object)
+                    else {
+                        return;
+                    };
+                    let required: std::collections::HashSet<&str> = resolved_schema
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+
+                    for (key, child_val) in map {
+                        let child_path = if path.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{path}.{key}")
+                        };
+                        let has_default =
+                            props.get(key).is_some_and(|s| s.get("default").is_some());
+                        if !required.contains(key.as_str()) && !has_default {
+                            assert!(
+                                !child_val.is_null()
+                                    && !child_val.as_array().is_some_and(Vec::is_empty)
+                                    && !child_val
+                                        .as_object()
+                                        .is_some_and(serde_json::Map::is_empty),
+                                "optional property `{child_path}` serialized as null/empty: {child_val}"
+                            );
+                        }
+                        if let Some(child_schema) = props.get(key) {
+                            check_node(child_val, child_schema, root, &child_path);
+                        }
+                    }
+                    for (key, prop_schema) in props {
+                        if prop_schema.get("default").is_some() {
+                            assert!(
+                                map.contains_key(key),
+                                "property `{path}.{key}` has a documented default in schema but was omitted"
+                            );
+                        }
+                    }
+                }
+                Value::Array(items) => {
+                    if let Some(item_schema) = resolved_schema.get("items") {
+                        for (i, item) in items.iter().enumerate() {
+                            check_node(item, item_schema, root, &format!("{path}[{i}]"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Construct a minimal resolved schema with default/empty optional fields across all
+        // major object types and verify serialization against the generated JSON schema.
+        let input = serde_json::json!({
+            "file_format": V2_RESOLVED_FILE_FORMAT,
+            "schema_url": "https://example.com/schemas/1.0.0",
+            "attribute_catalog": [{
+                "key": "a",
+                "type": "string",
+                "brief": "b",
+                "stability": "stable"
+            }],
+            "registry": {
+                "attributes": [0],
+                "attribute_groups": [{
+                    "id": "g",
+                    "attributes": [{"base": 0, "requirement_level": "required"}],
+                    "brief": "b",
+                    "stability": "stable"
+                }],
+                "spans": [{
+                    "type": "s",
+                    "kind": "internal",
+                    "name": {"note": "n"},
+                    "brief": "b",
+                    "stability": "stable"
+                }],
+                "metrics": [{
+                    "name": "m",
+                    "instrument": "counter",
+                    "unit": "1",
+                    "brief": "b",
+                    "stability": "stable"
+                }],
+                "events": [{
+                    "name": "e",
+                    "brief": "b",
+                    "stability": "stable"
+                }],
+                "entities": [{
+                    "type": "ent",
+                    "identity": [0],
+                    "brief": "b",
+                    "stability": "stable"
+                }]
+            },
+            "refinements": {
+                "spans": [],
+                "metrics": [],
+                "events": [],
+                "entities": []
+            }
+        });
+        let mut warnings = vec![];
+        let resolved = ResolvedTelemetrySchema::from_value_with_strict(
+            input,
+            "resolved.yaml",
+            true,
+            &mut warnings,
+        )
+        .expect("minimal resolved schema loads");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let serialized = serde_json::to_value(&resolved).expect("serialize resolved schema");
+        let schema = serde_json::to_value(schema_for!(ResolvedTelemetrySchema))
+            .expect("serialize resolved JSON schema");
+
+        check_node(&serialized, &schema, &schema, "");
     }
 }

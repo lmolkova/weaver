@@ -186,11 +186,12 @@ pub fn parse_v2_minor(file_format: &str, kind: &str) -> Option<u32> {
 #[must_use]
 pub fn annotate_schema(mut schema: Value) -> Value {
     for (index, (location, _)) in VARIANT_POLICIES.iter().enumerate() {
-        if let Some(node) = schema
-            .pointer_mut(&format!("/$defs/{location}"))
-            .and_then(Value::as_object_mut)
-        {
-            _ = node.insert(POLICY_KEYWORD.to_owned(), Value::from(index));
+        if let Some(node) = schema.pointer_mut(&format!("/$defs/{location}")) {
+            if is_variant_node(node) {
+                if let Some(obj) = node.as_object_mut() {
+                    _ = obj.insert(POLICY_KEYWORD.to_owned(), Value::from(index));
+                }
+            }
         }
     }
     // `Stability::Development` accepts `"experimental"` via `#[serde(alias)]`, which schemars omits.
@@ -280,7 +281,7 @@ pub fn check_schema_variant_policies(schema: &Value) -> Vec<String> {
     }
     for (location, policy) in VARIANT_POLICIES {
         let pointer = format!("/$defs/{location}");
-        let Some(node) = schema.pointer(&pointer) else {
+        let Some(node) = schema.pointer(&pointer).filter(|n| is_variant_node(n)) else {
             continue;
         };
         match policy {
@@ -320,23 +321,30 @@ pub fn check_schema_variant_policies(schema: &Value) -> Vec<String> {
     issues
 }
 
+/// Returns true if `node` chooses between more than one non-null variant.
+fn is_variant_node(node: &Value) -> bool {
+    node.as_object()
+        .and_then(|obj| {
+            obj.get("oneOf")
+                .or_else(|| obj.get("anyOf"))
+                .or_else(|| obj.get("enum"))
+                .and_then(Value::as_array)
+        })
+        .is_some_and(|branches| {
+            branches
+                .iter()
+                .filter(|b| b.get("type") != Some(&Value::String("null".to_owned())))
+                .count()
+                > 1
+        })
+}
+
 /// `$defs`-relative locations of nodes that choose between variants, except `Option`s.
 fn variant_nodes(node: &Value, location: &str, out: &mut BTreeSet<String>) {
     match node {
         Value::Object(obj) => {
-            let branches = obj
-                .get("oneOf")
-                .or_else(|| obj.get("anyOf"))
-                .or_else(|| obj.get("enum"))
-                .and_then(Value::as_array);
-            if let Some(branches) = branches {
-                let non_null = branches
-                    .iter()
-                    .filter(|b| b.get("type") != Some(&Value::String("null".to_owned())))
-                    .count();
-                if non_null > 1 {
-                    _ = out.insert(location.to_owned());
-                }
+            if is_variant_node(node) {
+                _ = out.insert(location.to_owned());
             }
             for (key, child) in obj {
                 let child_location = if location.is_empty() {
@@ -864,7 +872,7 @@ fn discriminators_match(schema: &Value, map: &Map<String, Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v2::manifest::DefinitionRegistryManifest;
+    use crate::v2::manifest::{DefinitionRegistryManifest, PublicationRegistryManifest};
     use crate::v2::SemConvSpecV2;
     use schemars::schema_for;
     use serde_json::json;
@@ -878,10 +886,18 @@ mod tests {
         serde_json::to_value(schema_for!(DefinitionRegistryManifest)).expect("schema")
     }
 
+    fn publication_manifest_schema() -> Value {
+        serde_json::to_value(schema_for!(PublicationRegistryManifest)).expect("schema")
+    }
+
     #[test]
     fn test_every_variant_type_has_a_policy() {
         let mut found = BTreeSet::new();
-        for schema in [spec_schema(), manifest_schema()] {
+        for schema in [
+            spec_schema(),
+            manifest_schema(),
+            publication_manifest_schema(),
+        ] {
             let issues = check_schema_variant_policies(&schema);
             assert!(issues.is_empty(), "{issues:#?}");
             if let Some(defs) = schema.get("$defs") {
@@ -901,7 +917,11 @@ mod tests {
 
     #[test]
     fn test_closed_enums_did_not_change() {
-        let schemas = [spec_schema(), manifest_schema()];
+        let schemas = [
+            spec_schema(),
+            manifest_schema(),
+            publication_manifest_schema(),
+        ];
         for schema in &schemas {
             let issues = check_schema_variant_policies(schema);
             assert!(issues.is_empty(), "{issues:#?}");
